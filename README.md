@@ -57,3 +57,18 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 Numia is written with the help of an AI coding assistant. Architectural
 decisions, the cryptography, and anything touching medical safety are made and
 reviewed by a human before it ships.
+
+## Security
+
+Found a vulnerability? Please report it privately rather than opening a public
+issue — see [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under the GNU Affero General Public License v3.0 only — see
+[LICENSE](LICENSE) for the full text.
+
+AGPL means that if you run a modified version of Numia as a network service,
+the people using it are entitled to its source. That is deliberate: this app
+holds medical and transition data, and the ability to check what the code
+actually does is part of what makes it trustworthy.
