@@ -608,15 +608,11 @@
             "description": "IANA-имя. Открыто: по нему сервер считает слоты и шлёт напоминания."
           },
           "profile_ciphertext": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "E2E-блоб с именем и формой обращения, base64(iv ‖ ct). Сервер не читает."
+            "description": "E2E-блоб с именем и формой обращения, base64(iv ‖ ct). Сервер не читает.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "e2e": {
             "type": "object",
@@ -677,15 +673,11 @@
             "description": "base64, соль PBKDF2 для вывода ключа из фразы."
           },
           "recovery_kdf_iterations": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Итерации PBKDF2. null — исторический якорь на 210 000. Брать из ответа, не из константы."
+            "description": "Итерации PBKDF2. null — исторический якорь на 210 000. Брать из ответа, не из константы.",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "anchor_version": {
             "type": "integer",
