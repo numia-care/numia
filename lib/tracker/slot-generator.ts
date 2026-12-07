@@ -1,4 +1,3 @@
-import { addDays, startOfDay } from 'date-fns'
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
@@ -17,16 +16,38 @@ export const SLOT_GEN_DAYS = 3
  * их не отметил. Раньше границы не было вообще, и один флип таймзоны или
  * правка расписания сметали неотмеченное прошлое насовсем.
  *
- * Считается от ТЕКУЩЕГО момента, а не от startOfDay(new Date()) как в окне
- * сверки ниже. Разница принципиальная: startOfDay даёт полночь в таймзоне
- * СЕРВЕРА (на Vercel это UTC), и для юзера западнее UTC формат в его зоне
- * отдаёт вчерашнюю дату — граница уехала бы на сутки назад и перестала
- * защищать ровно то, ради чего она нужна. Здесь берём now(), форматируем
- * сразу в зоне юзера — тот же приём, что в getTodayRange (lib/tracker/today.ts).
+ * Считается от ТЕКУЩЕГО момента и форматируется сразу в зоне юзера — тот же
+ * приём, что в getTodayRange (lib/tracker/today.ts). Брать вместо этого
+ * startOfDay(new Date()) нельзя: он даёт полночь в таймзоне РАНТАЙМА (на
+ * Vercel это UTC), и в часы, когда локальная дата юзера уже разошлась с
+ * UTC-датой, граница уезжает на сутки — защищает не тот день.
+ *
+ * Окно сверки в generateSlotsForActiveMeds считается отсюда же по этой самой
+ * причине (дефект C таймзонного бага дублей).
  */
 export function startOfUserDayUtc(timezone: string, now: Date = new Date()): Date {
   const ymd = formatInTimeZone(now, timezone, 'yyyy-MM-dd')
   return fromZonedTime(`${ymd}T00:00:00`, timezone)
+}
+
+/**
+ * Момент ВНУТРИ i-го календарного дня юзера, считая от его локальной полуночи.
+ * Нужен только чтобы получить календарную ДАТУ этого дня — время внутри
+ * произвольное, важно лишь не выпасть за границы суток.
+ *
+ * Почему не addDays(base, i): addDays прибавляет ровно 24 часа, а в сутки
+ * перехода на зимнее/летнее время их 25 или 23. От локальной полуночи «+24ч»
+ * в 25-часовые сутки не дотягивает до следующей даты — день повторяется, а
+ * следующий пропадает (проверено на Europe/Madrid 25.10.2026). Пока базой
+ * была полночь UTC, это не всплывало: в UTC переходов нет.
+ *
+ * Приём тот же, что в getTodayRange (lib/tracker/today.ts:30-35): прыгнуть с
+ * запасом и взять локальную дату точки приземления. Там для одного дня это
+ * +36ч, здесь то же самое обобщено — i*24 + 12. Запас в 12 часов покрывает
+ * сдвиг ±1ч с большим зазором, а до соседних суток (≥23ч) не достаёт.
+ */
+function dayInUserTz(startOfDayUtc: Date, i: number): Date {
+  return new Date(startOfDayUtc.getTime() + (i * 24 + 12) * 60 * 60 * 1000)
 }
 
 /**
@@ -58,7 +79,13 @@ export async function generateSlotsForActiveMeds(
     .is('deleted_at', null)
     .is('end_date', null)
 
-  const today = startOfDay(new Date())
+  // Локальная полночь ЮЗЕРА, не сервера. Здесь был startOfDay(new Date()) —
+  // полночь в зоне рантайма, а на Vercel это UTC. Для юзера восточнее UTC в
+  // ранние часы его дня (Москва, UTC+3 → 00:00–03:00) UTC-дата ещё вчерашняя,
+  // и всё окно ниже съезжало на сутки назад: сверка пересобирала вчера, пока
+  // экран показывал сегодня. Дубли сегодняшнего дня она в таком окне просто
+  // не видела. Ровно то, о чём предупреждает комментарий к startOfUserDayUtc.
+  const today = startOfUserDayUtc(timezone)
   const slots: {
     medication_id: string
     user_id: string
@@ -72,7 +99,10 @@ export async function generateSlotsForActiveMeds(
     const schedule = parseSchedule(med.schedule)
 
     for (let i = 0; i < days; i += 1) {
-      const day = addDays(today, i)
+      // Момент внутри i-го дня юзера. И dayYmd ниже, и computeSlotsForDay
+      // берут отсюда только календарную дату в его зоне, так что «полдень
+      // этого дня» подходит ровно так же, как полночь, но переживает DST.
+      const day = dayInUserTz(today, i)
       // Сравниваем КАЛЕНДАРНУЮ дату дня в tz юзера со start_date (строкой
       // YYYY-MM-DD) — лексикографическое сравнение строк = хронологическое.
       // Раньше тут было `new Date(day) < new Date(med.start_date)`: первое —
@@ -93,7 +123,10 @@ export async function generateSlotsForActiveMeds(
     }
   }
 
-  // --- Сверка: снести upcoming-слоты окна, которых нет в ожидаемом наборе ---
+  // --- Сверка: снести лишние слоты окна ------------------------------------
+  // Лишний = его нет в ожидаемом наборе. Для upcoming этого достаточно; для
+  // missed нужен ещё законный двойник в тот же день (дефект B, разбор ниже).
+  // taken/skipped не рассматриваются вовсе.
   // Границы окна в UTC — те же календарные дни в tz юзера, по которым шёл
   // цикл выше: [сегодня 00:00 tz, сегодня+days 00:00 tz).
   const windowStart = fromZonedTime(
@@ -101,28 +134,69 @@ export async function generateSlotsForActiveMeds(
     timezone,
   )
   const windowEnd = fromZonedTime(
-    `${formatInTimeZone(addDays(today, days), timezone, 'yyyy-MM-dd')}T00:00:00`,
+    `${formatInTimeZone(dayInUserTz(today, days), timezone, 'yyyy-MM-dd')}T00:00:00`,
     timezone,
   )
 
   const expected = new Set(slots.map((s) => `${s.medication_id}|${s.scheduled_at}`))
+
+  // Второй индекс, по КАЛЕНДАРНЫМ ДНЯМ юзера: «на этот день расписание у
+  // этого препарата слот ждёт». Нужен, чтобы отличить missed-дубль от
+  // настоящего пропуска — см. фильтр ниже.
+  //
+  // День считается ТОЙ ЖЕ `timezone`, что и окно выше и весь расчёт слотов
+  // (параметр функции, не зона рантайма). Возьми мы здесь серверную зону —
+  // завели бы ровно тот рассинхрон, который этой правкой и лечится.
+  const localDay = (iso: string) =>
+    formatInTimeZone(new Date(iso), timezone, 'yyyy-MM-dd')
+  const expectedDays = new Set(
+    slots.map((s) => `${s.medication_id}|${localDay(s.scheduled_at)}`),
+  )
+
   const { data: existing } = await supabase
     .from('intake_events')
-    .select('id, medication_id, scheduled_at')
+    .select('id, medication_id, scheduled_at, status')
     .eq('user_id', userId)
-    .eq('status', 'upcoming')
+    // taken и skipped не попадают в выборку ФИЗИЧЕСКИ. Это действия юзера, и
+    // стереть их нельзя ни при какой ошибке в фильтре ниже — барьер
+    // структурный, а не логический.
+    .in('status', ['upcoming', 'missed'])
     .gte('scheduled_at', windowStart.toISOString())
     .lt('scheduled_at', windowEnd.toISOString())
 
   // PostgREST отдаёт timestamptz в своём формате — нормализуем через Date,
   // чтобы строковое сравнение с нашим toISOString() было честным.
   const staleIds = (existing ?? [])
-    .filter(
-      (e) =>
-        !expected.has(
-          `${e.medication_id}|${new Date(e.scheduled_at as string).toISOString()}`,
-        ),
-    )
+    .filter((e) => {
+      const iso = new Date(e.scheduled_at as string).toISOString()
+      const medId = e.medication_id as string | null
+
+      // Слот стоит там, где расписание его и ждёт — не трогаем.
+      if (expected.has(`${medId}|${iso}`)) return false
+
+      // upcoming: лишний слот сносим, как и до этой правки.
+      const status = e.status as string
+      if (status === 'upcoming') return true
+
+      // Всё, что не upcoming и не missed (то есть taken/skipped), сохраняем
+      // безусловно. Запрос выше их и так не выбирает, но ветка нужна явная:
+      // без неё «остальное» проваливалось бы в логику missed, и достаточно
+      // было бы однажды расширить .in(...) выше, чтобы сверка начала стирать
+      // действия юзера. Второй барьер к структурному.
+      if (status !== 'missed') return false
+
+      // missed: сносим ТОЛЬКО при законном двойнике — слоте того же препарата
+      // в тот же локальный день, который расписание действительно ждёт. Это и
+      // есть подпись дубля от флипа зоны: пара строк на один приём, одна из
+      // которых успела замёрзнуть в missed (cron mark_missed_intakes) и тем
+      // самым стала недосягаема для прежней сверки — она смотрела только на
+      // upcoming. Отсюда и брались вечные дубли.
+      //
+      // Без двойника missed — НАСТОЯЩИЙ пропуск: препарат остановлен, удалён,
+      // расписание сменилось, слот осиротел. Такое не трогаем никогда,
+      // история приверженности дороже чистоты набора.
+      return expectedDays.has(`${medId}|${localDay(iso)}`)
+    })
     .map((e) => e.id as string)
 
   if (staleIds.length > 0) {

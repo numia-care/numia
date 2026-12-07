@@ -25,7 +25,6 @@
 // Секреты: только CRON_SECRET (см. send-reminders/index.ts и DEPLOY.md).
 
 import { createClient } from 'npm:@supabase/supabase-js@2'
-import { addDays } from 'npm:date-fns@4'
 import { formatInTimeZone, fromZonedTime } from 'npm:date-fns-tz@3'
 
 const DAYS_AHEAD = 3
@@ -39,29 +38,145 @@ const UPSERT_CHUNK = 500
 // та же минимизация, что в send-reminders).
 const userRef = (id: string) => String(id).slice(0, 8)
 
+/**
+ * Локальная полночь юзера в UTC. Порт startOfUserDayUtc из
+ * lib/tracker/slot-generator.ts.
+ *
+ * Здесь это ещё и единственный способ привязать цикл дней к зоне ЮЗЕРА:
+ * функция кросс-юзерная, одного общего «сегодня» у неё быть не может —
+ * у человека в Мадриде и у человека во Владивостоке это разные сутки.
+ */
+function startOfUserDayUtc(timezone: string, now: Date): Date {
+  const ymd = formatInTimeZone(now, timezone, 'yyyy-MM-dd')
+  return fromZonedTime(`${ymd}T00:00:00`, timezone)
+}
+
+/**
+ * Момент ВНУТРИ i-го календарного дня юзера, считая от его локальной полуночи.
+ * Порт dayInUserTz из lib/tracker/slot-generator.ts — см. подробный разбор там.
+ *
+ * Коротко: addDays прибавляет ровно 24 часа, а в сутки перехода на зимнее или
+ * летнее время их 25 или 23. От локальной полуночи «+24ч» в 25-часовые сутки
+ * не дотягивает до следующей даты — день повторяется, а следующий пропадает.
+ * Прыгаем с запасом (i*24 + 12) и берём локальную дату точки приземления:
+ * 12 часов покрывают сдвиг ±1ч с зазором, а до соседних суток (≥23ч) не
+ * достают.
+ */
+function dayInUserTz(startOfDayUtc: Date, i: number): Date {
+  return new Date(startOfDayUtc.getTime() + (i * 24 + 12) * 60 * 60 * 1000)
+}
+
 type Schedule =
   | { kind: 'daily'; times: string[] }
   | { kind: 'interval'; every_days: number; time: string; anchor_date: string }
 
-// Облегчённая версия zod-валидации из lib/tracker/schedule.ts: данные в БД
-// уже прошли полную проверку при записи, здесь достаточно отсечь мусор,
-// чтобы один битый ряд не уронил генерацию для всех остальных юзеров.
-function parseSchedule(input: unknown): Schedule | null {
+type SlotRow = {
+  medication_id: string
+  user_id: string
+  scheduled_at: string
+  status: 'upcoming'
+}
+
+// Инварианты расписания. Копия из lib/tracker/schedule.ts — значения обязаны
+// совпадать с zod-схемой там, иначе веб запишет то, что здесь отвергнется.
+const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/
+const MAX_TIMES = 12
+const MIN_EVERY_DAYS = 1
+const MAX_EVERY_DAYS = 180
+
+type ScheduleParse =
+  | { ok: true; schedule: Schedule }
+  | { ok: false; reason: string }
+
+/**
+ * Полная проверка schedule из БД.
+ *
+ * РАНЬШЕ здесь стояла облегчённая версия, и обоснованием ей было «данные в БД
+ * уже прошли zod при записи». Посылка оказалась неверной: zod живёт в рантайме
+ * Node, а в самой базе инварианта тогда не было — форма значения в колонке
+ * ничем не гарантировалась.
+ *
+ * Чем это обошлось: проверялась внешняя форма массива времён, а сами значения
+ * — нет. Неожидаемое время превращалось в Invalid Date, на приведении к ISO
+ * прогон падал целиком, и слоты не создавались НИ ОДНОМУ пользователю — пуши
+ * переставали приходить всем. Само не восстанавливалось.
+ *
+ * Закрыто там, где и следовало: CHECK medications_schedule_valid на
+ * medications.schedule (миграция 20261015120000, применена к проду
+ * 2026-10-18). Негодная форма в колонку больше не попадает — ни из веба, ни из
+ * iOS, ни из прямого запроса.
+ *
+ * Эта проверка остаётся второй линией и повторяет те же инварианты, включая
+ * формат каждого времени. Невалидное → ok: false, строка уходит в
+ * skippedInvalid, прогон остальных продолжается. Зачем она при живом
+ * констрейнте: ночная генерация не должна зависеть от того, что лежит в
+ * строке, — ни сейчас, ни если инвариант когда-нибудь ослабят.
+ *
+ * reason — статическая строка без значений из ряда: он уходит в логи, а туда
+ * медданные не тащим (privacy-аудит 2026-08-02).
+ */
+function parseSchedule(input: unknown): ScheduleParse {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, reason: 'schedule не JSON-объект' }
+  }
   const s = input as Record<string, unknown>
-  if (!s || typeof s !== 'object') return null
-  if (s.kind === 'daily' && Array.isArray(s.times) && s.times.length > 0) {
-    return s as Schedule
+
+  if (s.kind === 'daily') {
+    const times = s.times
+    if (!Array.isArray(times)) {
+      return { ok: false, reason: 'daily: times не массив' }
+    }
+    if (times.length < 1 || times.length > MAX_TIMES) {
+      return { ok: false, reason: `daily: times вне границ 1..${MAX_TIMES}` }
+    }
+    for (const time of times) {
+      if (typeof time !== 'string') {
+        return { ok: false, reason: 'daily: элемент times не строка' }
+      }
+      // Ровно та регулярка, что в zod: '9:00' без ведущего нуля — тоже мусор,
+      // и именно он давал Invalid Date, выглядя безобидно.
+      if (!TIME_REGEX.test(time)) {
+        return { ok: false, reason: 'daily: время не в формате HH:MM' }
+      }
+    }
+    // Дубли ломают unique-индекс (medication_id, scheduled_at) при вставке
+    // слотов — то же требование, что в zod.
+    if (new Set(times).size !== times.length) {
+      return { ok: false, reason: 'daily: повторяющиеся времена' }
+    }
+    // Собираем объект заново, а не `s as Schedule`: приведение было ложью
+    // (проверенного типа у s нет), и лишние ключи так же отсекаются, как их
+    // отсекает zod.
+    return { ok: true, schedule: { kind: 'daily', times: times as string[] } }
   }
-  if (
-    s.kind === 'interval' &&
-    typeof s.every_days === 'number' &&
-    s.every_days >= 1 &&
-    typeof s.time === 'string' &&
-    typeof s.anchor_date === 'string'
-  ) {
-    return s as Schedule
+
+  if (s.kind === 'interval') {
+    const { every_days: everyDays, time, anchor_date: anchorDate } = s
+    // Number.isInteger отсекает и дробные, и Infinity, и NaN — прежняя
+    // проверка `typeof === 'number' && >= 1` пропускала Infinity.
+    if (typeof everyDays !== 'number' || !Number.isInteger(everyDays)) {
+      return { ok: false, reason: 'interval: every_days не целое число' }
+    }
+    if (everyDays < MIN_EVERY_DAYS || everyDays > MAX_EVERY_DAYS) {
+      return {
+        ok: false,
+        reason: `interval: every_days вне границ ${MIN_EVERY_DAYS}..${MAX_EVERY_DAYS}`,
+      }
+    }
+    if (typeof time !== 'string' || !TIME_REGEX.test(time)) {
+      return { ok: false, reason: 'interval: time не в формате HH:MM' }
+    }
+    if (typeof anchorDate !== 'string' || !DATE_REGEX.test(anchorDate)) {
+      return { ok: false, reason: 'interval: anchor_date не в формате YYYY-MM-DD' }
+    }
+    return {
+      ok: true,
+      schedule: { kind: 'interval', every_days: everyDays, time, anchor_date: anchorDate },
+    }
   }
-  return null
+
+  return { ok: false, reason: 'kind не daily и не interval' }
 }
 
 // Порт computeSlotsForDay из lib/tracker/schedule.ts — см. подробные
@@ -150,81 +265,144 @@ Deno.serve(async (req) => {
     (profiles ?? []).map((p) => [p.id as string, p.timezone as string]),
   )
 
-  const today = new Date()
+  // Один момент на весь прогон; «сегодня» каждого юзера считается из него в
+  // ЕГО зоне (startOfUserDayUtc ниже), а не в зоне рантайма.
+  const now = new Date()
   let skippedInvalid = 0
-  const slots: {
-    medication_id: string
-    user_id: string
-    scheduled_at: string
-    status: 'upcoming'
-  }[] = []
+  // Отдельно от skippedInvalid: отвергнутое проверкой — ожидаемый случай, а
+  // упавшее с исключением значит, что parseSchedule чего-то не предусмотрел.
+  // Это сигнал о баге, и смешивать их в одном счётчике нельзя.
+  let skippedFailed = 0
+  const slots: SlotRow[] = []
   // Для сверки (reconcile) ниже: ожидаемые пары "medication_id|isoUtc" по
   // юзерам. У юзера с битым schedule сверку пропускаем — не зная ожидаемого
   // набора, нельзя решать, что лишнее.
   const expectedByUser = new Map<string, Set<string>>()
+  // Второй индекс для сверки, по КАЛЕНДАРНЫМ ДНЯМ юзера: пары
+  // "medication_id|локальный YYYY-MM-DD". Нужен, чтобы отличить missed-дубль
+  // от настоящего пропуска — разбор в фильтре сверки ниже.
+  const expectedDaysByUser = new Map<string, Set<string>>()
   const usersWithInvalid = new Set<string>()
 
   for (const med of meds) {
-    const schedule = parseSchedule(med.schedule)
-    if (!schedule) {
+    const medId = med.id as string
+    const userId = med.user_id as string
+
+    // В логи — id ПРЕПАРАТА и причина, и ничего больше. По нему битый ряд
+    // находится запросом, при этом сам schedule, название препарата и user_id
+    // в логи Supabase не уходят (privacy-аудит 2026-08-02). Прежний
+    // безличный «invalid schedule json» заметить проблему позволял, а найти
+    // строку — нет.
+    const parsed = parseSchedule(med.schedule)
+    if (!parsed.ok) {
       skippedInvalid += 1
-      usersWithInvalid.add(med.user_id as string)
-      // Идентификаторы в логи не пишем (privacy-аудит 2026-08-02): счётчика
-      // skippedInvalid хватает, чтобы заметить проблему, а конкретный ряд
-      // ищется запросом к БД, а не по логам Supabase.
-      console.error('medication with invalid schedule json, skipped')
+      usersWithInvalid.add(userId)
+      console.error(`medication ${medId} skipped: ${parsed.reason}`)
       continue
     }
-    const timezone = tzByUser.get(med.user_id as string) ?? 'UTC'
+    const timezone = tzByUser.get(userId) ?? 'UTC'
 
-    for (let i = 0; i < DAYS_AHEAD; i += 1) {
-      const day = addDays(today, i)
-      // Препарат ещё не стартовал в этот день — сравниваем календарные даты
-      // в tz юзера (start_date в БД — голая YYYY-MM-DD строка).
-      if (formatInTimeZone(day, timezone, 'yyyy-MM-dd') < (med.start_date as string)) {
-        continue
-      }
-      for (const utc of computeSlotsForDay(schedule, day, timezone)) {
-        const iso = utc.toISOString()
-        slots.push({
-          medication_id: med.id as string,
-          user_id: med.user_id as string,
-          scheduled_at: iso,
-          status: 'upcoming',
-        })
-        let expected = expectedByUser.get(med.user_id as string)
-        if (!expected) {
-          expected = new Set()
-          expectedByUser.set(med.user_id as string, expected)
+    // Препарат попадает в общий набор ТОЛЬКО целиком: сначала собираем его
+    // слоты в локальный буфер, фиксируем после успеха.
+    //
+    // Почему не писать сразу в slots: при исключении на середине дней в
+    // наборе осталась бы половина слотов препарата, и — хуже — половина
+    // ожидаемых пар в expectedByUser. Сверка ниже сносит upcoming-слоты,
+    // которых в ожидаемом наборе нет, то есть неполный набор означал бы
+    // удаление живых слотов. Буфер делает препарат атомарным.
+    const medSlots: SlotRow[] = []
+    const userToday = startOfUserDayUtc(timezone, now)
+    try {
+      for (let i = 0; i < DAYS_AHEAD; i += 1) {
+        // Момент внутри i-го дня ЮЗЕРА. Было addDays(today, i) — ровно +24ч от
+        // общего момента, что в сутки DST-перехода повторяет день и теряет
+        // следующий. computeSlotsForDay и dayYmd берут отсюда только
+        // календарную дату, так что «полдень дня» годится как полночь, но
+        // переживает переход.
+        const day = dayInUserTz(userToday, i)
+        // Препарат ещё не стартовал в этот день — сравниваем календарные даты
+        // в tz юзера (start_date в БД — голая YYYY-MM-DD строка).
+        if (formatInTimeZone(day, timezone, 'yyyy-MM-dd') < (med.start_date as string)) {
+          continue
         }
-        expected.add(`${med.id}|${iso}`)
+        for (const utc of computeSlotsForDay(parsed.schedule, day, timezone)) {
+          medSlots.push({
+            medication_id: medId,
+            user_id: userId,
+            scheduled_at: utc.toISOString(),
+            status: 'upcoming',
+          })
+        }
       }
+    } catch (e) {
+      // Последняя линия: parseSchedule выше уже отбивает всё, что роняло
+      // генерацию, но одна неучтённая строка не должна стоить пушей всем
+      // остальным. Раньше исключение здесь вылетало из Deno.serve, и терялись
+      // даже уже обработанные препараты — slots уходит в upsert только после
+      // этого цикла.
+      //
+      // Только имя класса ошибки: текст сообщения в общем случае может
+      // содержать значение, на котором упало, а это данные человека.
+      skippedFailed += 1
+      usersWithInvalid.add(userId)
+      console.error(
+        `medication ${medId} failed: ${e instanceof Error ? e.name : 'unknown error'}`,
+      )
+      continue
+    }
+
+    if (medSlots.length === 0) continue
+
+    let expected = expectedByUser.get(userId)
+    if (!expected) {
+      expected = new Set()
+      expectedByUser.set(userId, expected)
+    }
+    let expectedDays = expectedDaysByUser.get(userId)
+    if (!expectedDays) {
+      expectedDays = new Set()
+      expectedDaysByUser.set(userId, expectedDays)
+    }
+    for (const slot of medSlots) {
+      slots.push(slot)
+      expected.add(`${slot.medication_id}|${slot.scheduled_at}`)
+      // День считается ТОЙ ЖЕ зоной юзера, что и всё остальное в этой итерации.
+      expectedDays.add(
+        `${slot.medication_id}|${formatInTimeZone(new Date(slot.scheduled_at), timezone, 'yyyy-MM-dd')}`,
+      )
     }
   }
 
-  // --- Сверка: снести upcoming-слоты, не соответствующие расписаниям ---
-  // Та же логика и инвариант, что в lib/tracker/slot-generator.ts (см.
-  // комментарий там): сироты от смены tz / гонок / старых багов иначе
-  // живут вечно — upsert с другим scheduled_at их не перезаписывает.
-  // История (не-upcoming статусы) не трогается.
+  // --- Сверка: снести лишние слоты окна ------------------------------------
+  // Та же логика и инвариант, что в lib/tracker/slot-generator.ts. Лишний =
+  // его нет в ожидаемом наборе. Для upcoming этого достаточно; для missed
+  // нужен ещё законный двойник в тот же день (разбор в фильтре ниже).
+  // taken/skipped не рассматриваются вовсе.
+  //
+  // Зачем сверка вообще: сироты от смены tz, гонок и старых багов иначе живут
+  // вечно — upsert с другим scheduled_at их не перезаписывает.
   let deletedStale = 0
   for (const userId of userIds) {
     if (usersWithInvalid.has(userId)) continue
     const timezone = tzByUser.get(userId) ?? 'UTC'
+    const userToday = startOfUserDayUtc(timezone, now)
     const windowStart = fromZonedTime(
-      `${formatInTimeZone(today, timezone, 'yyyy-MM-dd')}T00:00:00`,
+      `${formatInTimeZone(userToday, timezone, 'yyyy-MM-dd')}T00:00:00`,
       timezone,
     )
     const windowEnd = fromZonedTime(
-      `${formatInTimeZone(addDays(today, DAYS_AHEAD), timezone, 'yyyy-MM-dd')}T00:00:00`,
+      `${formatInTimeZone(dayInUserTz(userToday, DAYS_AHEAD), timezone, 'yyyy-MM-dd')}T00:00:00`,
       timezone,
     )
 
     const { data: existing, error: existingError } = await supabase
       .from('intake_events')
-      .select('id, medication_id, scheduled_at')
+      .select('id, medication_id, scheduled_at, status')
       .eq('user_id', userId)
-      .eq('status', 'upcoming')
+      // taken и skipped не попадают в выборку ФИЗИЧЕСКИ. Это действия юзера, и
+      // стереть их нельзя ни при какой ошибке в фильтре ниже — барьер
+      // структурный, а не логический.
+      .in('status', ['upcoming', 'missed'])
       .gte('scheduled_at', windowStart.toISOString())
       .lt('scheduled_at', windowEnd.toISOString())
 
@@ -236,14 +414,43 @@ Deno.serve(async (req) => {
     }
 
     const expected = expectedByUser.get(userId) ?? new Set<string>()
+    const expectedDays = expectedDaysByUser.get(userId) ?? new Set<string>()
+
     // Формат timestamptz от PostgREST нормализуем через Date перед сравнением.
     const staleIds = (existing ?? [])
-      .filter(
-        (e) =>
-          !expected.has(
-            `${e.medication_id}|${new Date(e.scheduled_at as string).toISOString()}`,
-          ),
-      )
+      .filter((e) => {
+        const iso = new Date(e.scheduled_at as string).toISOString()
+        const medId = e.medication_id as string | null
+
+        // Слот стоит там, где расписание его и ждёт — не трогаем.
+        if (expected.has(`${medId}|${iso}`)) return false
+
+        // upcoming: лишний слот сносим, как и до этой правки.
+        const status = e.status as string
+        if (status === 'upcoming') return true
+
+        // Всё, что не upcoming и не missed (то есть taken/skipped), сохраняем
+        // безусловно. Запрос выше их и так не выбирает, но ветка нужна явная:
+        // без неё «остальное» проваливалось бы в логику missed, и достаточно
+        // было бы однажды расширить .in(...) выше, чтобы сверка начала стирать
+        // действия юзера. Второй барьер к структурному.
+        if (status !== 'missed') return false
+
+        // missed: сносим ТОЛЬКО при законном двойнике — слоте того же
+        // препарата в тот же локальный день, который расписание действительно
+        // ждёт. Это и есть подпись дубля от флипа зоны: пара строк на один
+        // приём, одна из которых успела замёрзнуть в missed (cron
+        // mark_missed_intakes) и тем самым стала недосягаема для прежней
+        // сверки — она смотрела только на upcoming. Отсюда и брались вечные
+        // дубли.
+        //
+        // Без двойника missed — НАСТОЯЩИЙ пропуск: препарат остановлен,
+        // удалён, расписание сменилось, слот осиротел. Такое не трогаем
+        // никогда, история приверженности дороже чистоты набора.
+        return expectedDays.has(
+          `${medId}|${formatInTimeZone(new Date(iso), timezone, 'yyyy-MM-dd')}`,
+        )
+      })
       .map((e) => e.id as string)
 
     if (staleIds.length > 0) {
@@ -282,6 +489,7 @@ Deno.serve(async (req) => {
     slotsComputed: slots.length,
     inserted, // меньше slotsComputed = остальные уже существовали, это норма
     deletedStale, // снесённые сироты (несоответствие расписанию/tz)
-    skippedInvalid,
+    skippedInvalid, // отвергнуто проверкой расписания — ожидаемый случай
+    skippedFailed, // упало с исключением — > 0 значит баг, надо смотреть
   })
 })

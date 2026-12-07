@@ -4,14 +4,22 @@ import { useState } from 'react'
 import { parse } from 'date-fns'
 
 import { convertValue, defaultUnitCode, getAnalyte, unitLabel } from '@/lib/labs/catalog'
+import { convertStrict, type UserRange } from '@/lib/labs/stats'
 import { cn } from '@/lib/utils'
 
-// График динамики одного показателя — чистая линия значений во времени.
-// Без референсных полос (коридоры в конфиге выключены, не трогаем). Свой SVG,
-// без зависимостей. Переключатель единицы конвертит точки на лету (convertValue,
-// детерминированно). Точки разных исходных единиц приводятся к выбранной.
+// График динамики одного показателя — линия значений во времени плюс полоса
+// персонального коридора, если он задан.
 //
-// X — даты, Y — значения. Эстетика пастельная (мох/шалфей).
+// Коридор задаёт ЧЕЛОВЕК (lab-range-editor), приложение его не вычисляет.
+// Полоса — это отрисовка заданных границ, а не вывод из данных.
+//
+// Пилюля положения жила здесь до шага 3.2 и переехала в карточку показателя
+// (labs-history), к крупному значению: там ей место по макету, а дубль в
+// шапке графика был бы шумом. Компонент общий — lab-position-pill.tsx.
+//
+// Свой SVG, без зависимостей. Переключатель единицы конвертит точки на лету.
+//
+// X — даты, Y — значения. Эстетика пастельная.
 
 interface ChartRow {
   value: number
@@ -33,7 +41,16 @@ const fmtDate = (t: number) => {
   return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: ChartRow[] }) {
+export function LabChart({
+  analyteCode,
+  rows,
+  range = null,
+}: {
+  analyteCode: string
+  rows: ChartRow[]
+  /** Персональный коридор показателя или null. Задан юзером, не вычисляется. */
+  range?: UserRange | null
+}) {
   const analyte = getAnalyte(analyteCode)
   const units = analyte?.units ?? []
   const hasToggle = units.length > 1
@@ -52,6 +69,17 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
     }))
     .sort((a, b) => a.t - b.t)
 
+  const hasPoints = points.length > 0
+
+  // ── Полоса коридора ───────────────────────────────────────────────────────
+  // Границы приводим к ТОЙ ЖЕ единице, что и точки, — иначе переключение
+  // пг/мл ↔ пмоль/л двигало бы точки, а полоса стояла бы на месте.
+  //
+  // Через convertStrict, а НЕ через convertValue выше: нестрогий при
+  // невозможности перевода молча отдаёт исходное число, и полоса нарисовалась
+  // бы не там, где означает. Не приводится — полосы просто нет.
+  const band = toBand(range, displayUnit, analyte)
+
   const ts = points.map((p) => p.t)
   const vs = points.map((p) => p.v)
   const minT = Math.min(...ts)
@@ -59,9 +87,17 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
   const dataMin = Math.min(...vs)
   const dataMax = Math.max(...vs)
 
-  // Диапазон Y с паддингом; плоская линия → искусственный размах.
-  let lo = dataMin
-  let hi = dataMax
+  // Домен Y — объединение данных И коридора. Без этого коридор 100–160 при
+  // замерах 200–300 уехал бы за кромку полотна, то есть исчез бы ровно в том
+  // случае, ради которого он и нужен: «я вне своих границ».
+  //
+  // На пустом массиве Math.min даёт Infinity, Math.max — -Infinity, и они
+  // корректно уступают границам коридора. Поэтому график с нулём точек, но с
+  // заданным коридором, рисуется сам собой.
+  let lo = band ? Math.min(dataMin, band.lo) : dataMin
+  let hi = band ? Math.max(dataMax, band.hi) : dataMax
+
+  // Плоская линия (или единственная точка) → искусственный размах.
   if (lo === hi) {
     lo -= 1
     hi += 1
@@ -78,9 +114,22 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
 
   const linePts = points.map((p) => `${xScale(p.t)},${yScale(p.v)}`).join(' ')
 
-  // Y-метки: max, середина, min (по реальным данным, не по паддингу).
-  const yTicks =
-    dataMin === dataMax ? [dataMin] : [dataMax, (dataMin + dataMax) / 2, dataMin]
+  // Y-метки. Есть коридор — подписываем его границы: они и есть то, с чем
+  // человек сверяется, а пять чисел на 320×160 не помещаются. Нет коридора —
+  // прежние три по данным.
+  const yTicks = band
+    ? band.lo === band.hi
+      ? [band.hi]
+      : [band.hi, band.lo]
+    : !hasPoints
+      ? []
+      : dataMin === dataMax
+        ? [dataMin]
+        : [dataMax, (dataMin + dataMax) / 2, dataMin]
+
+  // Пилюля положения переехала в карточку показателя (labs-history), к
+  // крупному значению — там ей место по макету, и дубль в шапке графика был
+  // бы шумом. Компонент общий: components/labs/lab-position-pill.tsx.
 
   return (
     <div className="mb-4 rounded-2xl bg-card p-4 ring-1 ring-border">
@@ -95,7 +144,7 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
               className={cn(
                 'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
                 displayUnit === u.code
-                  ? 'bg-[#5A6B4A] text-white'
+                  ? 'bg-primary text-primary-foreground'
                   : 'text-muted-foreground hover:text-foreground',
               )}
             >
@@ -106,26 +155,57 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
       )}
 
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img">
-        {/* Y-метки + тонкие горизонтальные линии сетки */}
+        {/* Полоса коридора — под линией и точками, иначе перекроет их. */}
+        {band && (
+          <>
+            <rect
+              x={PADDING.left}
+              y={yScale(band.hi)}
+              width={PLOT_W}
+              // yScale инвертирует: верхняя граница даёт МЕНЬШИЙ y.
+              height={Math.max(0, yScale(band.lo) - yScale(band.hi))}
+              rx={10}
+              fill="var(--color-lavender-soft)"
+              opacity={0.55}
+            />
+            {[band.hi, band.lo].map((v, i) => (
+              <line
+                key={i}
+                x1={PADDING.left}
+                y1={yScale(v)}
+                x2={W - PADDING.right}
+                y2={yScale(v)}
+                stroke="var(--color-lavender-deep)"
+                strokeWidth={1}
+                strokeDasharray="3 4"
+              />
+            ))}
+          </>
+        )}
+
+        {/* Y-метки. Линии сетки рисуем только без коридора: у полосы уже есть
+            свои пунктирные границы, вторая сетка поверх них — каша. */}
         {yTicks.map((tick, i) => {
           const y = yScale(tick)
           return (
             <g key={i}>
-              <line
-                x1={PADDING.left}
-                y1={y}
-                x2={W - PADDING.right}
-                y2={y}
-                stroke="#E8E2D8"
-                strokeWidth={1}
-              />
+              {!band && (
+                <line
+                  x1={PADDING.left}
+                  y1={y}
+                  x2={W - PADDING.right}
+                  y2={y}
+                  stroke="var(--border)"
+                  strokeWidth={1}
+                />
+              )}
               <text
                 x={PADDING.left - 6}
                 y={y}
                 textAnchor="end"
                 dominantBaseline="middle"
                 fontSize={9}
-                fill="#7A7A7A"
+                fill={band ? 'var(--color-lavender-deep)' : 'var(--muted-foreground)'}
               >
                 {fmtNum(tick)}
               </text>
@@ -138,7 +218,7 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
           <polyline
             points={linePts}
             fill="none"
-            stroke="#5A6B4A"
+            stroke="var(--chart-1)"
             strokeWidth={2}
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -152,20 +232,25 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
             cx={xScale(p.t)}
             cy={yScale(p.v)}
             r={3}
-            fill="#5A6B4A"
-            stroke="#FAF6F0"
+            fill="var(--chart-1)"
+            stroke="var(--background)"
             strokeWidth={1.5}
           />
         ))}
 
-        {/* X-метки: первая и последняя дата */}
-        <text x={PADDING.left} y={H - 6} textAnchor="start" fontSize={9} fill="#7A7A7A">
-          {fmtDate(minT)}
-        </text>
-        {maxT !== minT && (
-          <text x={W - PADDING.right} y={H - 6} textAnchor="end" fontSize={9} fill="#7A7A7A">
-            {fmtDate(maxT)}
-          </text>
+        {/* X-метки: первая и последняя дата. Без точек дат нет — minT там
+            Infinity, и подпись стала бы «Invalid Date». */}
+        {hasPoints && (
+          <>
+            <text x={PADDING.left} y={H - 6} textAnchor="start" fontSize={9} fill="var(--muted-foreground)">
+              {fmtDate(minT)}
+            </text>
+            {maxT !== minT && (
+              <text x={W - PADDING.right} y={H - 6} textAnchor="end" fontSize={9} fill="var(--muted-foreground)">
+                {fmtDate(maxT)}
+              </text>
+            )}
+          </>
         )}
       </svg>
 
@@ -176,3 +261,24 @@ export function LabChart({ analyteCode, rows }: { analyteCode: string; rows: Cha
     </div>
   )
 }
+
+/**
+ * Границы коридора в единице отображения — или null, если перевод не обоснован.
+ *
+ * Строгая проверка сопоставимости берётся ОБЩАЯ, из stats.ts: дублировать
+ * правило «что с чем сравнимо» в графике значило бы завести второй ответ,
+ * который через полгода разойдётся с первым. Её поведение уже покрыто тестами.
+ */
+function toBand(
+  range: UserRange | null,
+  displayUnit: string,
+  analyte: ReturnType<typeof getAnalyte>,
+): { lo: number; hi: number } | null {
+  if (!range || !analyte) return null
+  const lo = convertStrict(range.min, range.unitCode, displayUnit, analyte)
+  if (lo === null) return null
+  const hi = convertStrict(range.max, range.unitCode, displayUnit, analyte)
+  if (hi === null) return null
+  return { lo, hi }
+}
+

@@ -14,36 +14,46 @@ import { usePathname } from 'next/navigation'
 import { cn } from '@/lib/utils'
 
 /**
- * Нижнее таб-меню — тёмная плавающая пилюля (концепция Кая, фрейм «сегодня»):
- * #1A1A1A, r:31, только иконки (подписи — в aria-label), активная вкладка
- * подсвечена синеватой плашкой #375E70/20.
+ * Нижнее таб-меню — СВЕТЛАЯ стеклянная пилюля по финальному макету
+ * (фрейм «сегодня итог» 570:1691): белое стекло ~68% + backdrop-blur, r:31,
+ * тень-card; иконка + подпись, тёмные чернила навигации. Активный таб —
+ * приподнятая белая плашка.
  *
- * Массив TABS — задел под будущие вкладки: добавить пункт = одна строка.
- * iOS safe-area снизу; контент не перекрывается — за это отвечает
- * padding-bottom обёртки в (app)/layout.
+ * Фон пилюли — через токен --brand-glass-nav (тема может переопределить).
+ * iOS safe-area снизу; контент не перекрывается благодаря padding-bottom
+ * обёртки в (app)/layout.
  */
 
 type Tab = {
   href: string
-  /** ключ в messages.nav */
   key: 'today' | 'tracker' | 'path' | 'profile'
   icon: LucideIcon
-  /** доп. пути, при которых таб считается активным (для Профиля: его разделы) */
   match?: string[]
 }
 
+// match — под-страницы, которые живут НЕ на своём префиксе, но принадлежат
+// вкладке по смыслу. Правило простое: подсвечиваем ту вкладку, ИЗ КОТОРОЙ
+// на страницу реально ведёт ссылка.
+//
+// /tracker/* и /path/* сюда не входят намеренно: их накрывает совпадение по
+// собственному префиксу, отдельная строчка была бы дублем.
 const TABS: Tab[] = [
-  { href: '/', key: 'today', icon: SparklesIcon },
-  { href: '/tracker', key: 'tracker', icon: LeafIcon },
+  // /wiki — попадают из карточки «Вики» на дашборде (wiki-card.tsx), больше
+  // ниоткуда.
+  { href: '/', key: 'today', icon: SparklesIcon, match: ['/wiki'] },
+  // /labs* — «Анализы» это вкладка внутри «Препаратов» (принятая IA), и «+» с неё
+  // ведёт на /labs/new. Раньше строчка стояла у Профиля — верно для тех
+  // времён, когда «Анализы» были пунктом его меню. Пункт убрали в полировке
+  // 2026-08-04, а match забыли перенести, из-за чего на форме нового анализа
+  // подсвечивался «Профиль».
+  { href: '/tracker', key: 'tracker', icon: LeafIcon, match: ['/labs'] },
   { href: '/path', key: 'path', icon: RouteIcon },
-  // Профиль — дом для личного и служебного (бывшее «Ещё»): подсвечивается
-  // и на своих разделах. /more оставлен в match на переходный период —
-  // старый бандл в открытой PWA может ещё навигировать туда (редирект).
   {
     href: '/profile',
     key: 'profile',
     icon: UserRoundIcon,
-    match: ['/labs', '/wiki', '/settings', '/safety', '/more'],
+    // /more — редирект на /profile для старых бандлов; строчка безвредна.
+    match: ['/settings', '/safety', '/more'],
   },
 ]
 
@@ -53,7 +63,10 @@ export function BottomNav() {
 
   return (
     <nav className="fixed inset-x-0 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-40 flex justify-center px-6">
-      <ul className="flex h-[62px] w-full max-w-sm items-center justify-around rounded-full bg-nav px-3 shadow-lg">
+      <ul
+        className="shadow-card flex w-full max-w-sm items-center justify-around gap-1 rounded-[31px] border border-border px-2 py-2 backdrop-blur-[9px]"
+        style={{ backgroundColor: 'var(--brand-glass-nav)' }}
+      >
         {TABS.map((tab) => {
           const active =
             pathname === tab.href ||
@@ -64,20 +77,27 @@ export function BottomNav() {
               false)
           const Icon = tab.icon
           return (
-            <li key={tab.href}>
+            <li key={tab.href} className="flex-1">
               <Link
                 href={tab.href}
                 aria-current={active ? 'page' : undefined}
-                aria-label={t(tab.key)}
                 className={cn(
-                  'flex size-12 items-center justify-center rounded-full transition-colors',
-                  // Активная — синеватая плашка из макета (#375E70 @20%).
-                  active
-                    ? 'bg-[#375E70]/20 text-nav-foreground'
-                    : 'text-nav-foreground/60 hover:text-nav-foreground',
+                  'flex flex-col items-center gap-1 py-1 transition-colors',
+                  active ? 'text-foreground' : 'text-foreground/60 hover:text-foreground',
                 )}
               >
-                <Icon className="size-6" />
+                {/* Активный таб — белый круг за иконкой (по PNG-эталону). */}
+                <span
+                  className={cn(
+                    'flex size-9 items-center justify-center rounded-full transition-colors',
+                    active && 'shadow-soft -my-0.5 size-10 bg-white',
+                  )}
+                >
+                  <Icon className="size-5" strokeWidth={1.8} />
+                </span>
+                <span className="text-[9px] font-semibold leading-none">
+                  {t(tab.key)}
+                </span>
               </Link>
             </li>
           )

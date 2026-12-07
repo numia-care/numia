@@ -57,7 +57,11 @@ export function PinUnlockForm() {
   // Биометрия: включена ли на этом устройстве (кнопка), ошибка последней
   // попытки и DEK, развёрнутый биометрией для шага bio-newpin.
   const [bioAvailable, setBioAvailable] = useState(false)
-  const [bioError, setBioError] = useState<string | null>(null)
+  // Сообщение о биометрии + действие рядом с ним. Отдельная структура (а не
+  // строка), потому что у «не настроен» и «не получилось» разные кнопки и тон,
+  // и показывать их нужно ДАЖЕ когда bioAvailable уже false — иначе экран
+  // просто гасит кнопку Face ID и молчит (так было до переезда на новый домен).
+  const [bioNotice, setBioNotice] = useState<BioNotice | null>(null)
   const [bioDek, setBioDek] = useState<Dek | null>(null)
   // Умеет ли устройство биометрию вообще (для тихого предложения включить —
   // строчка под PIN-падом, видна пока биометрия не включена) + сам диалог.
@@ -178,7 +182,7 @@ export function PinUnlockForm() {
    * оставляем развёрнутый DEK и ведём задавать новый PIN.
    */
   async function onBioUnlock(forNewPin: boolean) {
-    setBioError(null)
+    setBioNotice(null)
     setBusy(true)
     try {
       const result = await unlockWithBiometric()
@@ -197,19 +201,24 @@ export function PinUnlockForm() {
       }
       setBusy(false)
       if (result.status === 'failed') {
-        // Например, passkey удалили из системных настроек. PIN всегда есть.
-        setBioError(
-          'Не получилось по биометрии. Войди по PIN — и загляни в настройки безопасности: возможно, биометрию нужно включить заново.',
-        )
+        // Например, passkey удалили из системных настроек. PIN всегда есть,
+        // поэтому предлагаем настроить заново прямо здесь, а не отсылаем в
+        // настройки.
+        setBioNotice({
+          text: 'Не получилось войти по Face ID. Войди по PIN или настрой Face ID заново.',
+          cta: 'Настроить заново',
+          tone: 'error',
+        })
       } else if (result.status === 'no_bio') {
-        // Набор пропал между рендером и тапом — прячем кнопку.
+        // Набор пропал между рендером и тапом — прячем кнопку, но НЕ молчим.
         setBioAvailable(false)
+        setBioNotice({ text: 'Face ID не настроен', cta: 'Настроить', tone: 'info' })
       }
       // 'cancelled' — юзер закрыл системный шит, молчим.
     } catch (e) {
       console.error('biometric unlock failed:', e)
       setBusy(false)
-      setBioError('Что-то пошло не так. Войди по PIN.')
+      setBioNotice({ text: 'Что-то пошло не так. Войди по PIN.', cta: null, tone: 'error' })
     }
   }
 
@@ -240,16 +249,16 @@ export function PinUnlockForm() {
 
   if (!checked) {
     return (
-      <div className="flex flex-1 items-center justify-center bg-[#FAF6F0]">
-        <span className="text-2xl text-[#5A6B4A]">✦</span>
+      <div className="flex flex-1 items-center justify-center bg-background">
+        <span className="text-2xl text-foreground">✦</span>
       </div>
     )
   }
 
   return (
-    <div className="flex flex-1 items-center justify-center bg-[#FAF6F0] px-6 py-16">
+    <div className="flex flex-1 items-center justify-center bg-background px-6 py-16">
       <main className="w-full max-w-md rounded-2xl bg-white p-8 shadow-sm ring-1 ring-black/[0.04]">
-        <div className="mb-6 flex items-center gap-2 text-[#5A6B4A]">
+        <div className="mb-6 flex items-center gap-2 text-foreground">
           <span className="text-2xl">✦</span>
           <span className="text-sm uppercase tracking-widest">Numia</span>
         </div>
@@ -258,16 +267,16 @@ export function PinUnlockForm() {
           <NewPinForm dek={bioDek} onSaved={() => setStep('bio-done')} />
         ) : step === 'bio-done' ? (
           <>
-            <h1 className="mb-1 text-2xl font-medium text-[#3A3A3A]">
-              Новый PIN сохранён ✦
+            <h1 className="mb-1 text-2xl font-medium text-foreground">
+              Новый PIN сохранён
             </h1>
-            <p className="mb-6 text-sm leading-relaxed text-[#7A7A7A]">
+            <p className="mb-6 text-sm leading-relaxed text-muted-foreground">
               Записи на месте. Дальше входи по биометрии или новому PIN.
             </p>
             <button
               type="button"
               onClick={() => router.replace('/')}
-              className="w-full rounded-xl bg-[#5A6B4A] px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-[#4A5A3A] focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60"
+              className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-ring/60"
             >
               Войти
             </button>
@@ -285,10 +294,10 @@ export function PinUnlockForm() {
           />
         ) : step === 'forgot' ? (
           <>
-            <h1 className="mb-1 text-2xl font-medium text-[#3A3A3A]">
+            <h1 className="mb-1 text-2xl font-medium text-foreground">
               Не помнишь PIN?
             </h1>
-            <p className="mb-6 text-sm leading-relaxed text-[#7A7A7A]">
+            <p className="mb-6 text-sm leading-relaxed text-muted-foreground">
               Ничего страшного.{' '}
               {bioAvailable
                 ? 'Биометрия открывает те же записи — войди по ней и задай новый PIN.'
@@ -302,14 +311,27 @@ export function PinUnlockForm() {
                   type="button"
                   disabled={busy}
                   onClick={() => onBioUnlock(true)}
-                  className="mb-3 w-full rounded-xl bg-[#5A6B4A] px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-[#4A5A3A] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60"
+                  className="mb-3 w-full rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-ring/60"
                 >
                   Войти по Face ID и задать новый PIN
                 </button>
-                {bioError && (
-                  <p className="mb-3 text-sm text-rose-600">{bioError}</p>
-                )}
               </>
+            )}
+
+            {/* Вне блока bioAvailable: если набор пропал между рендером и тапом,
+                блок выше исчезает — сообщение должно остаться. Кнопки-действия
+                здесь нет: настройка Face ID требует PIN, а на этом экране юзер
+                как раз потому, что PIN не помнит. */}
+            {bioNotice && (
+              <p
+                className={
+                  bioNotice.tone === 'error'
+                    ? 'mb-3 text-sm text-rose-600'
+                    : 'mb-3 text-sm text-muted-foreground'
+                }
+              >
+                {bioNotice.text}
+              </p>
             )}
 
             <button
@@ -317,24 +339,24 @@ export function PinUnlockForm() {
               onClick={() => setStep('recover')}
               className={
                 bioAvailable
-                  ? 'w-full rounded-xl border border-[#5A6B4A] bg-white px-4 py-3 text-sm font-medium text-[#5A6B4A] transition-colors hover:bg-[#5A6B4A]/5 focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60'
-                  : 'w-full rounded-xl bg-[#5A6B4A] px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-[#4A5A3A] focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60'
+                  ? 'w-full rounded-xl border border-primary bg-white px-4 py-3 text-sm font-medium text-foreground transition-colors hover:bg-primary/5 focus:outline-none focus:ring-2 focus:ring-ring/60'
+                  : 'w-full rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-ring/60'
               }
             >
               Ввести ключ восстановления
             </button>
 
             {/* Запасной, неприметный выход — для тех, у кого ключа нет. */}
-            <div className="mt-8 border-t border-[#E8E2D8] pt-5">
+            <div className="mt-8 border-t border-border pt-5">
               <button
                 type="button"
                 disabled={busy}
                 onClick={onForgot}
-                className="text-sm text-[#7A7A7A] underline-offset-4 hover:text-rose-600 hover:underline disabled:opacity-50"
+                className="text-sm text-muted-foreground underline-offset-4 hover:text-rose-600 hover:underline disabled:opacity-50"
               >
                 Сбросить всё
               </button>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#B8B0A4]">
+              <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                 Удалит PIN и выйдет из аккаунта. Без ключа восстановления
                 зашифрованные записи после сброса не вернуть.
               </p>
@@ -343,24 +365,33 @@ export function PinUnlockForm() {
             <button
               type="button"
               onClick={() => {
-                setBioError(null)
+                setBioNotice(null)
                 setStep('unlock')
               }}
-              className="mt-6 block w-full text-center text-sm text-[#7A7A7A] underline-offset-4 hover:text-[#5A6B4A] hover:underline"
+              className="mt-6 block w-full text-center text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
             >
               ← Назад
             </button>
           </>
         ) : (
           <>
-        <h1 className="mb-1 text-2xl font-medium text-[#3A3A3A]">
-          {bioAvailable ? 'С возвращением ✦' : 'Введи PIN'}
+        <h1 className="mb-1 text-2xl font-medium text-foreground">
+          {bioAvailable ? 'С возвращением' : 'Введи PIN'}
         </h1>
-        <p className="mb-6 text-sm text-[#7A7A7A]">
+        <p className="mb-6 text-sm text-muted-foreground">
           {bioAvailable
             ? 'Войди по биометрии или введи PIN.'
             : 'Те же 6 цифр, что и при первом входе.'}
         </p>
+
+        {/* Биометрия отвалилась прямо в этой сессии (или её тут и не было):
+            кнопки Face ID уже нет, поэтому сообщение с действием живёт
+            отдельно — иначе экран молча гасит кнопку. */}
+        {!bioAvailable && bioNotice && (
+          <div className="mb-5">
+            <BioNoticeBlock notice={bioNotice} onEnroll={() => setEnrollOpen(true)} />
+          </div>
+        )}
 
         {/* Кнопка, не авто-вызов: WebAuthn требует user gesture, а внезапный
             системный шит при каждом развороте приложения раздражал бы. */}
@@ -370,15 +401,15 @@ export function PinUnlockForm() {
               type="button"
               disabled={busy}
               onClick={() => onBioUnlock(false)}
-              className="w-full rounded-xl border border-[#5A6B4A] bg-white px-4 py-3 text-sm font-medium text-[#5A6B4A] transition-colors hover:bg-[#5A6B4A]/5 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60"
+              className="w-full rounded-xl border border-primary bg-white px-4 py-3 text-sm font-medium text-foreground transition-colors hover:bg-primary/5 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-ring/60"
             >
               Войти по Face ID / Touch ID
             </button>
-            {bioError && <p className="mt-2 text-sm text-rose-600">{bioError}</p>}
-            <div className="mt-5 flex items-center gap-3 text-xs text-[#B8B0A4]">
-              <span className="h-px flex-1 bg-[#E8E2D8]" />
+            <BioNoticeBlock notice={bioNotice} onEnroll={() => setEnrollOpen(true)} />
+            <div className="mt-5 flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />
               или PIN
-              <span className="h-px flex-1 bg-[#E8E2D8]" />
+              <span className="h-px flex-1 bg-border" />
             </div>
           </div>
         )}
@@ -399,7 +430,7 @@ export function PinUnlockForm() {
           {lockoutLeft > 0 ? (
             // Пауза после серии неверных попыток. Тон спокойный: это защита,
             // не наказание — настоящий владелец просто подождёт и попробует.
-            <p className="text-sm text-[#7A7A7A]">
+            <p className="text-sm text-muted-foreground">
               Слишком много попыток подряд. Пауза {lockoutLeft}{' '}
               {lockoutLeft % 10 === 1 && lockoutLeft % 100 !== 11
                 ? 'секунду'
@@ -407,7 +438,7 @@ export function PinUnlockForm() {
                     ![12, 13, 14].includes(lockoutLeft % 100)
                   ? 'секунды'
                   : 'секунд'}{' '}
-              — а если PIN не вспоминается, ниже есть выход ✦
+              — а если PIN не вспоминается, ниже есть выход
             </p>
           ) : (
             error && <p className="text-sm text-rose-600">{error}</p>
@@ -415,7 +446,7 @@ export function PinUnlockForm() {
           <button
             type="submit"
             disabled={pin.length !== 6 || busy || lockoutLeft > 0}
-            className="w-full rounded-xl bg-[#5A6B4A] px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-[#4A5A3A] disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#C9B6E4]/60"
+            className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-ring/60"
           >
             {busy ? 'Проверяем…' : lockoutLeft > 0 ? `Подожди ${lockoutLeft} c` : 'Войти'}
           </button>
@@ -426,31 +457,35 @@ export function PinUnlockForm() {
             type="button"
             disabled={busy}
             onClick={() => {
-              setBioError(null)
+              setBioNotice(null)
               setStep('forgot')
             }}
             className={
               attempts >= SOFT_LOCKOUT_AFTER
                 ? 'text-rose-600 underline-offset-4 hover:underline disabled:opacity-50'
-                : 'text-[#7A7A7A] underline-offset-4 hover:text-[#5A6B4A] hover:underline disabled:opacity-50'
+                : 'text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:opacity-50'
             }
           >
             Не помню PIN
           </button>
 
-          {/* Тихое предложение включить биометрию — живёт там, где боль:
-              прямо у ввода PIN. Видно, пока биометрия не включена (после
-              включения его место занимает кнопка «Войти по Face ID» выше).
-              Только уверенное 'yes': предложение, которое упрётся в «не
-              поддерживается», хуже чем никакого. */}
-          {!bioAvailable && bioSupport === 'yes' && (
+          {/* Предложение настроить биометрию — живёт там, где боль: прямо у
+              ввода PIN. Видно, пока биометрия не включена (после включения его
+              место занимает кнопка «Войти по Face ID» выше).
+              'unknown' тоже показываем: 'no' мы уже отсеяли честной проверкой
+              платформенного аутентификатора, а 'unknown' значит лишь «браузер
+              не сказал про PRF». Раньше здесь стояло строгое 'yes' — и на
+              устройствах без getClientCapabilities экран не предлагал ничего
+              вообще. Если PRF всё-таки не окажется, это корректно отработает
+              BiometricEnrollDialog ('prf_unsupported'). */}
+          {!bioAvailable && bioSupport !== 'no' && bioSupport !== 'pending' && (
             <button
               type="button"
               disabled={busy}
               onClick={() => setEnrollOpen(true)}
-              className="text-[#7A7A7A] underline-offset-4 hover:text-[#5A6B4A] hover:underline disabled:opacity-50"
+              className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:opacity-50"
             >
-              Хочешь входить по Face ID? ✦
+              Настроить вход по Face ID
             </button>
           )}
         </div>
@@ -464,10 +499,56 @@ export function PinUnlockForm() {
         <BiometricEnrollDialog
           open={enrollOpen}
           onClose={() => setEnrollOpen(false)}
-          onEnrolled={() => setBioAvailable(true)}
+          onEnrolled={() => {
+            setBioAvailable(true)
+            setBioNotice(null) // «не настроен» больше не про нас
+          }}
         />
 
       </main>
+    </div>
+  )
+}
+
+// Сообщение о состоянии биометрии + действие рядом.
+//   info  — «Face ID не настроен» (констатация, не ошибка)
+//   error — попытка входа не удалась
+// Кнопка открывает тот же BiometricEnrollDialog, что и предложение под
+// PIN-падом: настройка требует PIN, который на экране входа юзер и вводит.
+interface BioNotice {
+  text: string
+  cta: string | null
+  tone: 'info' | 'error'
+}
+
+function BioNoticeBlock({
+  notice,
+  onEnroll,
+}: {
+  notice: BioNotice | null
+  onEnroll: () => void
+}) {
+  if (!notice) return null
+  return (
+    <div className="mt-2">
+      <p
+        className={
+          notice.tone === 'error'
+            ? 'text-sm text-rose-600'
+            : 'text-sm text-muted-foreground'
+        }
+      >
+        {notice.text}
+      </p>
+      {notice.cta && (
+        <button
+          type="button"
+          onClick={onEnroll}
+          className="mt-1 text-sm text-foreground underline underline-offset-4 hover:text-foreground/80"
+        >
+          {notice.cta}
+        </button>
+      )}
     </div>
   )
 }

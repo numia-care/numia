@@ -52,6 +52,12 @@ The easiest way to deploy your Next.js app is to use the [Vercel Platform](https
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
 
+## Development
+
+Numia is written with the help of an AI coding assistant. Architectural
+decisions, the cryptography, and anything touching medical safety are made and
+reviewed by a human before it ships.
+
 ## Security
 
 Found a vulnerability? Please report it privately rather than opening a public

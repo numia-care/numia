@@ -4,33 +4,35 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 
 import { decryptNote, type MoodLevel, type PathEntry } from '@/lib/path/entries'
-import { MOOD_COLOR } from '@/lib/path/mood'
 import { cn } from '@/lib/utils'
-import { EntryDeleteButton } from './entry-delete-button'
+import { MoodBadge } from './mood-badge'
 
-// Карточка дневниковой записи в ленте «Пути»: индикатор настроения (если есть) +
-// расшифрованный текст (если есть) + дата. Настроение открыто (edет в
-// метаданных, расшифровка не нужна). Текст шифрован — расшифровываем лениво, как
-// подпись фото: пока запись не подъехала к вьюпорту, шифротекст не трогаем.
+// Дневниковая карточка по PNG-эталону «путь1/3»: чистая белая карточка r:20,
+// текст 12px (обрезан многоточием), внизу дата (ДД.ММ.ГГ, semibold) слева и
+// муд-бейдж справа. Без ярлыка «Дневник» — тип читается по виду. Кнопок в
+// карточке нет (как в макете): тап открывает полный просмотр.
+// Текст шифрован — расшифровываем лениво (когда карточка у вьюпорта).
 
-const dayLabel = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' })
+const dateLabel = new Intl.DateTimeFormat('ru-RU', {
+  day: '2-digit',
+  month: '2-digit',
+  year: '2-digit',
+})
 
 export function DiaryCard({
   entry,
-  onDelete,
+  onOpen,
 }: {
   entry: PathEntry
-  onDelete: (entry: PathEntry) => void
+  onOpen: (entry: PathEntry) => void
 }) {
   const t = useTranslations('path')
-  const tMood = useTranslations('path.mood')
   const containerRef = useRef<HTMLDivElement>(null)
 
   const [visible, setVisible] = useState(false)
   const [note, setNote] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
 
-  // Ленивость: грузим/расшифровываем текст, только когда карточка близко к экрану.
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
@@ -64,60 +66,52 @@ export function DiaryCard({
     }
   }, [visible, entry])
 
-  const date = dayLabel.format(new Date(entry.occurredAt))
+  const date = dateLabel.format(new Date(entry.occurredAt))
   const hasNote = entry.noteCiphertext !== null
 
   return (
-    // Появление с fade+подъёмом при первом попадании во вьюпорт — как у
-    // медиа-записей (EntryMedia), visible уже отслеживается для расшифровки.
     <div
       ref={containerRef}
       className={cn(
-        // r:20 (не 30): после перехода на шкалу радиусов Кая rounded-2xl стал
-        // 30px и съедал поля карточки — на 390px было тесно.
-        'rounded-lg bg-card p-5 ring-1 ring-border transition-all duration-500 motion-reduce:transition-none',
+        'shadow-card relative rounded-[20px] bg-card p-4 transition-all duration-500 motion-reduce:transition-none',
+        // Отклик на нажатие: карточка мягко «проседает» под пальцем.
+        'has-[.entry-open:active]:scale-[0.98]',
         visible ? 'translate-y-0 opacity-100' : 'translate-y-3 opacity-0',
       )}
     >
-      {/* «Ярлычок»-заголовок карточки — как в концепции макета. */}
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          {t('diaryTag')}
-        </span>
-        <div className="flex items-center gap-2">
-          <time className="text-sm text-foreground/60" dateTime={entry.occurredAt}>
-            {date}
-          </time>
-          <EntryDeleteButton entry={entry} onDelete={onDelete} />
-        </div>
-      </div>
+      {/* Невидимая кнопка на всю карточку — открывает полный просмотр, где
+          текст виден целиком (в ленте он обрезан многоточием). */}
+      <button
+        type="button"
+        onClick={() => onOpen(entry)}
+        aria-label={t('viewer.open')}
+        className="entry-open absolute inset-0 z-0 cursor-pointer"
+      />
 
-      {/* Индикатор настроения (если есть) — ✦ в цвете ступени + подпись,
-          тот же язык, что в шкале ввода. */}
-      {entry.mood != null && (
-        <div className="mb-2 flex items-center gap-2">
-          <span
-            aria-hidden
-            className="text-lg leading-none"
-            style={{ color: MOOD_COLOR[entry.mood as MoodLevel] }}
-          >
-            ✦
-          </span>
-          <span className="text-sm text-foreground/80">
-            {tMood(`level.${entry.mood}`)}
-          </span>
-        </div>
-      )}
-
-      {/* Текст (если есть). Пока расшифровывается — мягкий скелетон. */}
+      {/* Текст: до 8 строк, дальше многоточие (как в эталоне «...ког...»). */}
       {hasNote &&
         (failed ? (
-          <p className="text-sm text-foreground/50">{t('thumbError')}</p>
+          <p className="text-xs text-foreground/50">{t('thumbError')}</p>
         ) : note !== null ? (
-          <p className="whitespace-pre-wrap text-foreground/90">{note}</p>
+          <p className="line-clamp-5 text-[12px] leading-[1.4] text-foreground">
+            {note}
+          </p>
         ) : (
-          <div className="h-5 w-2/3 animate-pulse rounded bg-foreground/5" />
+          <div className="space-y-1.5">
+            <div className="h-3 w-full animate-pulse rounded bg-foreground/5" />
+            <div className="h-3 w-4/5 animate-pulse rounded bg-foreground/5" />
+            <div className="h-3 w-2/3 animate-pulse rounded bg-foreground/5" />
+          </div>
         ))}
+
+      <div className={cn('flex items-center justify-between gap-2', hasNote && 'mt-3')}>
+        <time className="text-[11px] font-semibold text-foreground" dateTime={entry.occurredAt}>
+          {date}
+        </time>
+        {entry.mood != null && (
+          <MoodBadge level={entry.mood as MoodLevel} size={24} />
+        )}
+      </div>
     </div>
   )
 }

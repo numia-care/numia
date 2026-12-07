@@ -10,6 +10,13 @@ import { deleteEntry, listEntries, type PathEntry } from '@/lib/path/entries'
 import { buttonVariants } from '@/components/ui/button'
 import { DiaryCard } from './diary-card'
 import { EntryMedia } from './entry-media'
+import { EntryViewer } from './entry-viewer'
+import { PathBoard } from './path-board'
+import {
+  PathToolbar,
+  type PathView,
+  type TypeFilter,
+} from './path-toolbar'
 
 // Окно «Отменить» после подтверждения удаления: запись уже скрыта из ленты,
 // но реально удаляется только по истечении. Совпадает с duration тоста.
@@ -34,6 +41,13 @@ type State =
 export function PathFeed() {
   const t = useTranslations('path')
   const [state, setState] = useState<State>({ kind: 'loading' })
+  // Тулбар: активный фильтр по типу, порядок сортировки, вид (дорожка/мозаика).
+  const [activeType, setActiveType] = useState<TypeFilter>(null)
+  const [sortDesc, setSortDesc] = useState(true)
+  const [view, setView] = useState<PathView>('path')
+  // Открытая в полном просмотре запись — по id, а не по индексу: фильтр и
+  // порядок ленты меняются, id переживает и то, и другое.
+  const [openId, setOpenId] = useState<string | null>(null)
   // Счётчик перезагрузок: retry-кнопка инкрементит → эффект перезапускается.
   // Идиоматичный способ «дёрнуть» эффект заново, без вынесенной async-функции.
   const [reloadKey, setReloadKey] = useState(0)
@@ -185,64 +199,62 @@ export function PathFeed() {
 
   if (state.entries.length === 0) return <EmptyState />
 
-  return <Timeline entries={state.entries} onDelete={scheduleDelete} />
-}
+  // Фильтр по типу + порядок сортировки (метаданные приходят occurred_at desc).
+  const filtered = state.entries.filter((e) =>
+    activeType === null ? true : e.entryType === activeType,
+  )
+  const ordered = sortDesc ? filtered : [...filtered].reverse()
 
-// ── Лента, сгруппированная по месяцам (новые сверху) ─────────────────────────
-
-function Timeline({
-  entries,
-  onDelete,
-}: {
-  entries: PathEntry[]
-  onDelete: (entry: PathEntry) => void
-}) {
-  const groups = groupByMonth(entries)
+  // -1 — записи в текущей выборке нет (закрыли, удалили, сменили фильтр).
+  const openIndex = openId === null ? -1 : ordered.findIndex((e) => e.id === openId)
 
   return (
-    <div className="space-y-10">
-      {groups.map((group) => (
-        <section key={group.key}>
-          <h2 className="mb-4 font-heading text-xl capitalize text-foreground/70">
-            {group.label}
-          </h2>
-          <div className="space-y-5">
-            {group.items.map((entry) =>
-              entry.entryType === 'diary' ? (
-                <DiaryCard key={entry.id} entry={entry} onDelete={onDelete} />
-              ) : (
-                <EntryMedia key={entry.id} entry={entry} onDelete={onDelete} />
-              ),
-            )}
-          </div>
-        </section>
-      ))}
-    </div>
+    <>
+      <PathToolbar
+        activeType={activeType}
+        onSelectType={setActiveType}
+        sortDesc={sortDesc}
+        onToggleSort={() => setSortDesc((v) => !v)}
+        view={view}
+        onToggleView={() => setView((v) => (v === 'path' ? 'grid' : 'path'))}
+        addHref="/path/new"
+      />
+
+      {ordered.length === 0 ? (
+        <p className="rounded-2xl bg-card p-8 text-center text-foreground/70 ring-1 ring-border">
+          {t('toolbar.emptyFiltered')}
+        </p>
+      ) : (
+        // Две колонки мозаикой; в виде «дорожка» между карточками — плавная
+        // кривая (макет, фреймы 583:155 / 591:398).
+        <PathBoard
+          entries={ordered}
+          view={view}
+          renderEntry={(entry, side) =>
+            entry.entryType === 'diary' ? (
+              // У дневника бейдж настроения остаётся ВНУТРИ карточки (так в
+              // макете) — сторона колонки ему не нужна.
+              <DiaryCard entry={entry} onOpen={(e) => setOpenId(e.id)} />
+            ) : (
+              <EntryMedia entry={entry} onOpen={(e) => setOpenId(e.id)} side={side} />
+            )
+          }
+        />
+      )}
+
+      {/* Полный просмотр по тапу: листается свайпом по той же выборке, что и
+          лента. Удаление живёт здесь — в карточках кнопок нет. */}
+      {openIndex >= 0 && (
+        <EntryViewer
+          entries={ordered}
+          index={openIndex}
+          onIndexChange={(i) => setOpenId(ordered[i].id)}
+          onClose={() => setOpenId(null)}
+          onDelete={scheduleDelete}
+        />
+      )}
+    </>
   )
-}
-
-// Группировка по «год-месяц». entries уже отсортированы occurred_at desc
-// (listEntries), поэтому группы и записи внутри идут от новых к старым.
-function groupByMonth(
-  entries: PathEntry[],
-): { key: string; label: string; items: PathEntry[] }[] {
-  const monthLabel = new Intl.DateTimeFormat('ru-RU', {
-    month: 'long',
-    year: 'numeric',
-  })
-  const groups: { key: string; label: string; items: PathEntry[] }[] = []
-
-  for (const entry of entries) {
-    const d = new Date(entry.occurredAt)
-    const key = `${d.getFullYear()}-${d.getMonth()}`
-    const last = groups[groups.length - 1]
-    if (last && last.key === key) {
-      last.items.push(entry)
-    } else {
-      groups.push({ key, label: monthLabel.format(d), items: [entry] })
-    }
-  }
-  return groups
 }
 
 // ── Вспомогательные состояния экрана ─────────────────────────────────────────
@@ -251,7 +263,6 @@ function EmptyState() {
   const t = useTranslations('path')
   return (
     <div className="rounded-2xl bg-card p-8 text-center ring-1 ring-border">
-      <div className="mb-3 text-3xl">✦</div>
       <h2 className="mb-2 font-heading text-xl text-foreground">
         {t('emptyTitle')}
       </h2>

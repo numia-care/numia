@@ -22,8 +22,8 @@ export default function SafetyPage() {
   return (
     <div>
       <StickyBackBar />
-      <div className="mx-auto w-full max-w-2xl px-5 py-10 sm:py-14">
-      <header className="mb-10">
+      <div className="page-shell py-10 sm:py-14">
+      <header className="mb-6">
         <div className="mb-6 flex items-center gap-2 text-moss">
           <span className="text-2xl">✦</span>
           <span className="text-sm uppercase tracking-widest">Numia</span>
@@ -121,7 +121,7 @@ export default function SafetyPage() {
 
         <Section title="Ключ восстановления">
           <p>
-            При создании PIN показываем 12 слов — «Ключ восстановления ✦». Это
+            При создании PIN показываем 12 слов — «Ключ восстановления». Это
             единственный способ вернуть зашифрованные записи, если PIN забыт
             или устройство сменилось. Сами слова на сервер не попадают никогда.
           </p>

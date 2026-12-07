@@ -1,6 +1,6 @@
 'use client'
 
-import { ChevronDownIcon } from 'lucide-react'
+import { ChevronDownIcon, SquarePenIcon } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { useState } from 'react'
 import Link from 'next/link'
@@ -11,64 +11,89 @@ import type { Schedule } from '@/lib/tracker/schedule'
 import { formatDoseWithUnit } from '@/lib/tracker/units'
 import { cn } from '@/lib/utils'
 
+import { MedFormIcon } from './med-form-icon'
 import { MedicationDeleteButton } from './medication-delete-button'
 
-// Препарат в списке — строка-пилюля по фрейму Кая (серая, r:40 свёрнутая):
-//   имя … «доза • форма» [шеврон]
-// Разворот: расписание + бейдж типа + действия (Изменить / Убрать).
-// Клиентский: разворот — локальный state.
+// Карточка препарата — ЗАМЕР эталона преппараты2:
+//   [название … доза] [белый круг-шеврон]
+// Заливка — фирменный градиент белый→бледно-голубой (--brand-grad-med, токен).
+// Свёрнуто 53.7 (полная пилюля), развёрнуто 93.5 при r:27, зазор между
+// карточками 4 (замер 3.3–4.6).
+// Разворот: иконка формы слева, расписание и ближайший приём, справа — две
+// пилюли-действия: белая с карандашом и розовая с корзиной (в макете это
+// иконки, а не текстовые «Изменить»/«Убрать»).
 export function MedicationCard({ med }: { med: MedicationRow }) {
   const t = useTranslations('tracker')
   const [expanded, setExpanded] = useState(false)
 
   return (
     <div
-      className={cn(
-        'border border-[#D4D4D4] bg-[#EDEBE9] shadow-card transition-[border-radius] duration-200',
-        // Свёрнуто — фиксированные 26px (= половина высоты 52px, выглядит как
-        // пилюля), НЕ rounded-full. rounded-full = 9999px: при развороте карточка
-        // мгновенно становится высокой, и пока transition тянет радиус вниз, на
-        // высоком элементе он читается как «капсула» с радиусом в полвысоты —
-        // отсюда эффект «сдавливается, потом расправляется». 26px→25px незаметно.
-        expanded ? 'rounded-[25px]' : 'rounded-[26px]',
-      )}
+      // Радиус ПОСТОЯННЫЙ, без перехода и без смены класса при развороте.
+      //
+      // Раньше здесь было rounded-full ↔ rounded-[27px] с
+      // transition-[border-radius] duration-200, и это давало баг «карточка
+      // сдавливается, потом щёлкает»: в Tailwind 4 rounded-full компилируется
+      // в border-radius: 3.40282e38px (максимальный float32). Высота при
+      // развороте менялась мгновенно, а радиус ехал с 3.4e38 к 27 — и всё это
+      // время браузер рисовал его обрезанным по половине высоты, то есть
+      // капсулой высотой 93px. Ниже порога значение падало лишь в последнее
+      // мгновение шкалы, так что 200мс карточка стояла в неправильной форме,
+      // а потом скачком принимала правильную.
+      //
+      // 27 работает в обоих состояниях само: свёрнутая карточка 54px высотой
+      // (py-2 + кружок 38), половина = 27, значит радиус 27 рисуется полной
+      // пилюлей — ровно как было. Развёрнутая получает свой замеренный r:27.
+      className="shadow-card rounded-[27px]"
+      // Градиент — из токена-примитива (тема может переопределить --brand-grad-med).
+      style={{ backgroundImage: 'var(--brand-grad-med)' }}
     >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        className="flex min-h-[52px] w-full items-center gap-3 px-4 py-2 text-left"
+        className="flex min-h-[52px] w-full items-center gap-3 py-2 pr-2 pl-5 text-left"
       >
-        <span className="min-w-0 flex-1 truncate text-sm text-[#1F1F1F]">
+        <span className="min-w-0 flex-1 truncate text-[15px] font-medium text-foreground">
           {med.name}
         </span>
-        <span className="shrink-0 text-xs text-[#1F1F1F]/80">
-          {formatDoseWithUnit(med.dose_amount, med.dose_unit)} •{' '}
-          {t(`medForm.${med.form}`)}
+        <span className="shrink-0 text-xs text-foreground/70">
+          {formatDoseWithUnit(med.dose_amount, med.dose_unit)}
         </span>
-        <ChevronDownIcon
-          className={cn(
-            'size-4 shrink-0 text-[#1F1F1F]/70 transition-transform',
-            expanded && 'rotate-180',
-          )}
-        />
+        {/* Белый круг с шевроном — контрол разворота (по фрейму). */}
+        <span className="shadow-soft flex size-[38px] shrink-0 items-center justify-center rounded-full bg-card">
+          <ChevronDownIcon
+            className={cn(
+              'size-4 text-foreground/70 transition-transform',
+              expanded && 'rotate-180',
+            )}
+          />
+        </span>
       </button>
 
       {expanded && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-3">
-          <div className="min-w-0">
-            <p className="text-[11px] leading-snug text-[#1F1F1F]/70">
-              {formatSchedule(med.schedule, t)}
-            </p>
-            <NextIntakeLine med={med} />
-            <KindBadge kind={med.kind} />
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 pb-4">
+          {/* Иконка формы слева от описания — по макету. */}
+          <div className="flex min-w-0 items-center gap-3">
+            <MedFormIcon form={med.form} className="size-5 shrink-0 text-foreground" />
+            <div className="min-w-0">
+              <p className="text-[11px] leading-snug text-foreground/70">
+                {formatSchedule(med.schedule, t)}
+              </p>
+              <NextIntakeLine med={med} />
+              <KindBadge kind={med.kind} />
+            </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+
+          {/* Пилюли-действия 47×29, r:14 (замер). Подписи ушли в aria-label —
+              в макете это иконки без текста. */}
+          <div className="flex shrink-0 items-center gap-2">
             <Link
               href={`/tracker/${med.id}/edit`}
-              className="rounded-full px-3 py-1.5 text-xs text-[#1F1F1F]/70 transition-colors hover:bg-white/50 hover:text-[#1F1F1F]"
+              aria-label={t('card.editButton')}
+              title={t('card.editButton')}
+              className="shadow-soft flex h-[29px] w-[47px] items-center justify-center rounded-full bg-card text-foreground transition-colors hover:bg-white"
             >
-              {t('card.editButton')}
+              <SquarePenIcon className="size-[18px]" strokeWidth={1.8} />
             </Link>
             <MedicationDeleteButton id={med.id} name={med.name} />
           </div>
@@ -94,7 +119,7 @@ function NextIntakeLine({ med }: { med: MedicationRow }) {
     tomorrow: t('card.nextTomorrow'),
   })
   return (
-    <p className="mt-0.5 text-[11px] font-medium leading-snug text-[#1F1F1F]">
+    <p className="mt-0.5 text-[11px] font-medium leading-snug text-foreground">
       {t('card.next', { when })}
     </p>
   )
@@ -108,7 +133,7 @@ function KindBadge({ kind }: { kind: MedicationRow['kind'] }) {
     antiandrogen: 'border-chip-yellow-border bg-chip-yellow text-[#6B5A1E]',
     progesterone: 'border-[#EBCEFF] bg-[#E8BAF7]/60 text-[#5A3A6B]',
     testosterone: 'border-chip-blue-border bg-chip-blue text-[#2E4A5A]',
-    other: 'border-[#D4D4D4] bg-white/60 text-[#5A5A5A]',
+    other: 'border-border bg-white/60 text-[#5A5A5A]',
   }
   return (
     <span
